@@ -1,44 +1,89 @@
-# ML Engineering Suite — Electrical Engineering & AI Systems
+# EE Power Transformer Thermal & Power-Loss Predictor (Pure NumPy MLP)
 
-A modular collection of three trained, verified neural network projects spanning **Electrical Engineering** and **AI Systems Development**, engineered with principled weight/bias initialization, decoupled AdamW regularization, cosine annealing learning rates, and automated out-of-sample generalization tests.
+**Branch:** `ee-transformer-thermal-mlp`  
+**Domain:** Electrical Engineering — Power Systems & Thermal Modeling  
+**Task:** Multi-Output Nonlinear Regression  
+**Implementation:** 100% Pure NumPy (explicit forward pass, SiLU derivatives, analytical backpropagation, AdamW optimizer, and cosine annealing)
 
-## Repository Branches
+---
 
-Each machine learning model lives in its own dedicated branch with its own focused `README.md`, code, and saved weights/biases, while `main` brings the entire suite and cross-model test runner together:
+## 1. Engineering Problem & Physics Model
 
-| Branch | Domain | Model & Framework | Key Test Metrics |
+Substation power transformers (modeled here as a **25 MVA industrial 3-phase unit**) fail prematurely when winding hot-spot temperatures exceed insulation thermal limits. This model predicts two continuous physical targets simultaneously from 8 operating sensors:
+
+### Input Features (8)
+| # | Feature | Unit / Range | Physical Role |
 |---|---|---|---|
-| `main` | Full Suite | All 3 models + `train_all.py` + `test_models.py` | All tests passing (`seed=999`) |
-| `ee-transformer-thermal-mlp` | Electrical Engineering | Pure NumPy 4-layer SiLU MLP (Multi-Output Regression) | **\(R^2 = 0.99977\)** (Temp MAE `0.45°C`, Loss MAE `0.61 kW`) |
-| `ee-power-fault-classifier` | Electrical Engineering | PyTorch Residual MLP (6-Class Classification) | **Accuracy `99.93%`** (`99.96%` unseen), Macro-F1 `0.9993` |
-| `ai-llm-router-multitask` | AI Systems Development | PyTorch Multi-Task Shared-Trunk Net (Routing + Regression) | **Tier Acc `94.80%`**, **Reg \(R^2 = 0.96272\)** |
+| 0 | `load_current_pu` | `0.15 – 1.35 p.u.` | Primary driver of \(I^2 R\) copper loss and winding thermal gradient |
+| 1 | `ambient_temp_c` | `-5 – 48 °C` | Thermal baseline |
+| 2 | `power_factor` | `0.72 – 0.99` | Low PF increases reactive current and copper heating |
+| 3 | `thd_pct` | `1.0 – 14.0 %` | Total Harmonic Distortion increases eddy-current & stray losses |
+| 4 | `cooling_fan_rpm_norm` | `0.20 – 1.00` | Forced-air cooling efficiency |
+| 5 | `oil_health_index` | `0.50 – 1.00` | Dielectric oil viscosity & heat-transfer quality |
+| 6 | `voltage_pu` | `0.92 – 1.08 p.u.` | Drives no-load core hysteresis & eddy loss (\(\propto V^{2.1}\)) |
+| 7 | `duty_cycle_hours` | `0.0 – 12.0 h` | Exponential thermal saturation over sustained load |
 
-## Weight & Bias Engineering Principles Used Across All Models
+### Output Targets (2)
+1. **`hotspot_temp_c` (°C):** Winding hot-spot temperature following an IEEE C57.91-inspired nonlinear top-oil + winding-gradient thermal rise model (with realistic `±0.45 °C` thermocouple noise).
+2. **`total_loss_kw` (kW):** Combined core loss + copper \(I^2 R\) + harmonic eddy + stray loss (with `±0.60 kW` wattmeter noise).
 
-1. **Variance-Preserving Initialization:** He/Kaiming normal initialization on hidden layers (`std = sqrt(2 / fan_in)`), scaled Xavier/Glorot on output heads, zero-initialized biases, and unit-scale normalization layers.
-2. **Decoupled Weight Decay (AdamW):** L2 decay is applied strictly to 2D weight matrices (`W`), never to 1D biases (`b`) or `BatchNorm`/`LayerNorm` parameters.
-3. **Zero-Leakage Scaling:** `StandardScalerNP` is fit exclusively on training splits before transforming validation and test splits.
-4. **Stability & Generalization:** Cosine annealing learning rate schedules, global-norm gradient clipping, best-validation-checkpoint restoration, and spectral-norm weight health diagnostics in `common.py`.
+---
 
-## Quick Start
+## 2. Network Architecture & Math
+
+- **Architecture:** `8 -> 96 -> 96 -> 48 -> 2` (19,154 total trainable parameters)
+- **Activation:** Smooth **SiLU (Swish)**: \(\text{SiLU}(z) = z \cdot \sigma(z)\), with exact analytical gradient \(\sigma(z)(1 + z(1 - \sigma(z)))\) — avoids dead ReLU neurons and models smooth physics curves cleanly.
+- **Weight & Bias Initialization:**
+  - Hidden weights `W1, W2, W3`: **He / Kaiming Normal** (\(\text{std} = \sqrt{2 / \text{fan\_in}}\))
+  - Output weight `W4`: **Xavier / Glorot Normal** (\(\text{std} = \sqrt{2 / (\text{fan\_in} + \text{fan\_out})}\))
+  - All biases `b1..b4`: initialized to **0**
+- **Optimization:**
+  - **Decoupled AdamW** (`weight_decay = 1e-4` applied **strictly to weights `W`**, never to biases `b`)
+  - **Cosine Annealing LR** (`3e-3 -> 1e-4` over 260 epochs)
+  - **Global-norm gradient clipping** (`max_norm = 5.0`)
+  - **Train-only feature & target standardization** (`StandardScalerNP`) + best validation checkpoint restoration
+
+---
+
+## 3. Verified Test Performance
+
+| Split | Overall \(R^2\) | `hotspot_temp_c` \(R^2\) / MAE | `total_loss_kw` \(R^2\) / MAE |
+|---|---:|---:|---:|
+| Held-out Test (\(n = 1{,}200\)) | **0.99977** | **0.99970** / `0.451 °C` (MAPE `0.84%`) | **0.99983** / `0.610 kW` (MAPE `0.99%`) |
+| Unseen `seed=999` Test (\(n = 2{,}000\)) | **0.99977** | **0.99971** / `0.44 °C` | **0.99983** / `0.60 kW` |
+
+*(Both MAEs sit right at the irreducible sensor noise floor of `0.45 °C` and `0.60 kW`.)*
+
+---
+
+## 4. Learned Weight & Bias Diagnostics
+
+Saved in `artifacts/ee_power_thermal_weights.npz` and summarized in `artifacts/ee_power_thermal_summary.json`:
+
+| Parameter | Shape | Mean | Std | L2 Norm | Spectral Norm |
+|---|---|---:|---:|---:|---:|
+| `W1` | `[8, 96]` | `-0.0126` | `0.4054` | `11.2394` | `4.6574` |
+| `b1` | `[1, 96]` | `-0.0244` | `0.0568` | `0.6055` | — |
+| `W2` | `[96, 96]` | `-0.0086` | `0.1417` | `13.6334` | `3.1821` |
+| `b2` | `[1, 96]` | `-0.0361` | `0.0454` | `0.5681` | — |
+| `W3` | `[96, 48]` | `-0.0032` | `0.1406` | `9.5492` | `2.3719` |
+| `b3` | `[1, 48]` | `-0.0228` | `0.0390` | `0.3131` | — |
+| `W4` | `[48, 2]` | `0.0050` | `0.1311` | `1.2854` | `0.9785` |
+| `b4` | `[1, 2]` | `-0.0228` | `0.0060` | `0.0334` | — |
+
+All tensors are finite, zero-centered, and have smoothly decreasing spectral norms (`4.66 -> 3.18 -> 2.37 -> 0.98`), indicating Lipschitz-stable generalization with no exploding or dead weights.
+
+---
+
+## 5. How to Run
 
 ```bash
-# Requirements: Python 3.10+, numpy, torch
-pip install numpy torch
-
-# Train all 3 models and export checkpoints + weight/bias diagnostics to ./artifacts/
-python train_all.py
-
-# Load saved weights and run unseen-seed generalization + physics/domain sanity tests
-python test_models.py
+pip install numpy
+python ee_power_thermal_net.py
 ```
 
-## Project Files (`main`)
-
-- `common.py` — Deterministic seeding, `StandardScalerNP`, regression/classification metrics, and weight/bias health diagnostics (mean, std, L2 norm, spectral norm).
-- `ee_power_thermal_net.py` — Pure NumPy MLP predicting 3-phase transformer winding hot-spot temperature (°C) and total power loss (kW).
-- `ee_fault_classifier.py` — PyTorch Residual MLP classifying 6 3-phase power-system fault regimes from voltages, currents, symmetrical components, and THD.
-- `ai_llm_router_net.py` — PyTorch Multi-Task network routing prompts across 4 LLM tiers (`8B / 32B / 70B / Reasoning_CoT`) while jointly predicting end-to-end latency (ms) and cost ($/1k requests).
-- `train_all.py` — Master training pipeline.
-- `test_models.py` — Automated verification suite checking weight health, unseen generalization (`seed=999`), and physical monotonicity / domain edge cases.
-- `artifacts/` — Saved `.npz` / `.pt` model weights, scalers, and JSON diagnostic summaries.
+### Files on This Branch
+- `ee_power_thermal_net.py` — Dataset generator, pure NumPy MLP, analytical backprop, AdamW trainer, and evaluator
+- `common.py` — Standardization, regression metrics, and weight/bias diagnostic utilities
+- `artifacts/ee_power_thermal_weights.npz` — Saved trained `W1..W4` and `b1..b4` arrays
+- `artifacts/ee_power_thermal_summary.json` — Scaler parameters, test metrics, and weight diagnostics
